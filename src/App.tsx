@@ -1,0 +1,446 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import './App.css'
+import { buildAiReplyPrompt, isQueuedHumanPost } from './features/board/aiReply'
+import { canManagePost, canManageThread } from './features/board/boardPermissions'
+import {
+  addPost,
+  claimPostForAiReply,
+  createThread,
+  deletePost,
+  deleteThread,
+  markPostReplyStatus,
+  subscribePosts,
+  subscribeThreads,
+  updatePost,
+  updateThread,
+} from './features/board/boardRepository'
+import type { BoardPost, BoardThread } from './features/board/types'
+import { firebaseConfigError } from './lib/firebase/firebaseApp'
+
+const aiReplyApiUrl = import.meta.env.VITE_AI_REPLY_API_URL ?? 'http://127.0.0.1:8789/api/ai-reply'
+const aiRepliesPerHumanPost = 10
+
+function formatDate(date: Date | null) {
+  if (!date) return '同期中'
+  return new Intl.DateTimeFormat('ja-JP', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date)
+}
+
+function App() {
+  const [threads, setThreads] = useState<BoardThread[]>([])
+  const [posts, setPosts] = useState<BoardPost[]>([])
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null)
+  const [newTitle, setNewTitle] = useState('')
+  const [newBody, setNewBody] = useState('')
+  const [replyBody, setReplyBody] = useState('')
+  const [isCreating, setIsCreating] = useState(false)
+  const [isReplying, setIsReplying] = useState(false)
+  const [editingThreadId, setEditingThreadId] = useState<string | null>(null)
+  const [editingThreadTitle, setEditingThreadTitle] = useState('')
+  const [editingThreadBody, setEditingThreadBody] = useState('')
+  const [editingPostId, setEditingPostId] = useState<string | null>(null)
+  const [editingPostBody, setEditingPostBody] = useState('')
+  const [isSaving, setIsSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const localProcessingPostIds = useRef(new Set<string>())
+
+  useEffect(() => {
+    if (firebaseConfigError) return
+
+    return subscribeThreads((nextThreads) => {
+      setThreads(nextThreads)
+      setSelectedThreadId((current) => current ?? nextThreads[0]?.id ?? null)
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!selectedThreadId || firebaseConfigError) return
+
+    return subscribePosts(selectedThreadId, setPosts)
+  }, [selectedThreadId])
+
+  const selectedThread = useMemo(
+    () => threads.find((thread) => thread.id === selectedThreadId) ?? null,
+    [selectedThreadId, threads],
+  )
+
+  const respondWithAi = useCallback(
+    async (threadTitle: string, targetPost: BoardPost, recentPosts: BoardPost[]) => {
+      const claimed = await claimPostForAiReply(targetPost.threadId, targetPost.id)
+      if (!claimed) return
+
+      try {
+        for (let index = 0; index < aiRepliesPerHumanPost; index += 1) {
+          const prompt = buildAiReplyPrompt({
+            threadTitle,
+            targetPost,
+            recentPosts,
+            replyIndex: index + 1,
+          })
+          const response = await fetch(aiReplyApiUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt }),
+          })
+          const data = await response.json()
+          if (!response.ok || typeof data.reply !== 'string') {
+            throw new Error(data.error ?? 'AI返信の生成に失敗しました。')
+          }
+
+          await addPost(
+            targetPost.threadId,
+            data.reply,
+            recentPosts.length + index + 1,
+            'bot',
+            `名無しさん@AI ${index + 1}`,
+            targetPost.id,
+          )
+        }
+        await markPostReplyStatus(targetPost.threadId, targetPost.id, 'done')
+      } catch (caught) {
+        await markPostReplyStatus(targetPost.threadId, targetPost.id, 'failed')
+        setError(caught instanceof Error ? caught.message : 'AI返信に失敗しました。')
+      }
+    },
+    [],
+  )
+
+  useEffect(() => {
+    if (!selectedThread || posts.length === 0) return
+
+    for (const post of posts) {
+      if (!isQueuedHumanPost(post) || localProcessingPostIds.current.has(post.id)) continue
+
+      localProcessingPostIds.current.add(post.id)
+      void respondWithAi(selectedThread.title, post, posts).finally(() => {
+        localProcessingPostIds.current.delete(post.id)
+      })
+      break
+    }
+  }, [posts, respondWithAi, selectedThread])
+
+  async function handleCreateThread(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!newTitle.trim() || !newBody.trim() || isCreating) return
+
+    setIsCreating(true)
+    setError(null)
+    try {
+      const threadId = await createThread({ title: newTitle, body: newBody })
+      setPosts([])
+      setSelectedThreadId(threadId)
+      setNewTitle('')
+      setNewBody('')
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'スレッド作成に失敗しました。')
+    } finally {
+      setIsCreating(false)
+    }
+  }
+
+  async function handleAddReply(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!selectedThreadId || !replyBody.trim() || isReplying) return
+
+    setIsReplying(true)
+    setError(null)
+    try {
+      await addPost(selectedThreadId, replyBody, posts.length + 1)
+      setReplyBody('')
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'レス投稿に失敗しました。')
+    } finally {
+      setIsReplying(false)
+    }
+  }
+
+  function startEditThread(thread: BoardThread) {
+    setEditingThreadId(thread.id)
+    setEditingThreadTitle(thread.title)
+    setEditingThreadBody(thread.bodyPreview)
+  }
+
+  async function handleUpdateThread(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!editingThreadId || !editingThreadTitle.trim() || !editingThreadBody.trim() || isSaving) {
+      return
+    }
+
+    setIsSaving(true)
+    setError(null)
+    try {
+      await updateThread(editingThreadId, {
+        title: editingThreadTitle,
+        body: editingThreadBody,
+      })
+      setEditingThreadId(null)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'スレッド更新に失敗しました。')
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  async function handleDeleteThread(threadId: string) {
+    if (!window.confirm('このスレッドと投稿を削除しますか？')) return
+
+    setError(null)
+    try {
+      await deleteThread(threadId)
+      if (selectedThreadId === threadId) {
+        setSelectedThreadId(null)
+        setPosts([])
+      }
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'スレッド削除に失敗しました。')
+    }
+  }
+
+  function startEditPost(post: BoardPost) {
+    setEditingPostId(post.id)
+    setEditingPostBody(post.body)
+  }
+
+  async function handleUpdatePost(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!selectedThreadId || !editingPostId || !editingPostBody.trim() || isSaving) return
+
+    setIsSaving(true)
+    setError(null)
+    try {
+      await updatePost(selectedThreadId, editingPostId, editingPostBody)
+      setEditingPostId(null)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '投稿更新に失敗しました。')
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  async function handleDeletePost(post: BoardPost) {
+    if (!window.confirm('この投稿を削除しますか？')) return
+
+    setError(null)
+    try {
+      await deletePost(post.threadId, post.id)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '投稿削除に失敗しました。')
+    }
+  }
+
+  if (firebaseConfigError) {
+    return (
+      <main className="setup-shell">
+        <section className="setup-panel">
+          <p className="eyebrow">Firebase setup</p>
+          <h1>自動レス掲示板</h1>
+          <p>Firebase設定がまだ入っていません。</p>
+          <pre>{firebaseConfigError}</pre>
+          <p>.env.example をコピーして .env.local を作成してください。</p>
+        </section>
+      </main>
+    )
+  }
+
+  return (
+    <main className="board-shell">
+      <aside className="control-column">
+        <div className="control-top">
+          <section className="sidebar">
+            <div className="brand-block">
+              <p className="eyebrow">Firestore onSnapshot demo</p>
+              <h1>自動レス掲示板</h1>
+              <p>
+                スレを立てると人間の投稿を検知してローカルLLMが返信します。別タブで開くと更新が即時反映されます。
+              </p>
+            </div>
+
+            <form className="thread-form" onSubmit={handleCreateThread}>
+              <label>
+                スレタイ
+                <input
+                  value={newTitle}
+                  onChange={(event) => setNewTitle(event.target.value)}
+                  placeholder="例: 今日ちょっとへこんだ話"
+                  maxLength={60}
+                />
+              </label>
+              <label>
+                本文
+                <textarea
+                  value={newBody}
+                  onChange={(event) => setNewBody(event.target.value)}
+                  placeholder="最初の投稿を書いてください"
+                  rows={4}
+                />
+              </label>
+              <button type="submit" disabled={isCreating || !newTitle.trim() || !newBody.trim()}>
+                {isCreating ? '作成中...' : 'スレッドを立てる'}
+              </button>
+            </form>
+
+            {error && <p className="error-message">{error}</p>}
+          </section>
+
+          <section className="learning-note">
+            <h2>今回の学習ポイント</h2>
+            <p>
+              Firestoreの変更を <code>onSnapshot</code>{' '}
+              で購読し、人間の投稿だけをローカルLLMへ送ります。返信もFirestoreに保存します。
+            </p>
+          </section>
+        </div>
+
+        <section className="thread-list" aria-label="スレッド一覧">
+          <div className="section-header">
+            <span>Threads</span>
+            <strong>{threads.length}</strong>
+          </div>
+          {threads.length === 0 ? (
+            <div className="empty-state">まだスレッドがありません。上のフォームから作成してください。</div>
+          ) : (
+            threads.map((thread) => (
+              <article
+                className={`thread-card ${thread.id === selectedThreadId ? 'is-active' : ''}`}
+                key={thread.id}
+              >
+                {editingThreadId === thread.id ? (
+                  <form className="inline-edit-form" onSubmit={handleUpdateThread}>
+                    <input
+                      value={editingThreadTitle}
+                      onChange={(event) => setEditingThreadTitle(event.target.value)}
+                      aria-label="スレッドタイトルを編集"
+                    />
+                    <textarea
+                      value={editingThreadBody}
+                      onChange={(event) => setEditingThreadBody(event.target.value)}
+                      aria-label="スレッド本文を編集"
+                      rows={3}
+                    />
+                    <div className="action-row">
+                      <button type="submit" disabled={isSaving}>
+                        保存
+                      </button>
+                      <button type="button" className="secondary-button" onClick={() => setEditingThreadId(null)}>
+                        やめる
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <>
+                    <button
+                      className="thread-select"
+                      type="button"
+                      onClick={() => {
+                        setPosts([])
+                        setSelectedThreadId(thread.id)
+                      }}
+                    >
+                      <span className="thread-title">{thread.title}</span>
+                      <span className="thread-preview">{thread.bodyPreview}</span>
+                      <span className="thread-meta">
+                        <span>{thread.postCount} posts</span>
+                        <span>{thread.autoReplyStatus === 'running' ? 'AI返信あり' : '更新済み'}</span>
+                        <span>{formatDate(thread.updatedAt)}</span>
+                      </span>
+                    </button>
+                    {canManageThread(thread) && (
+                      <div className="action-row">
+                        <button type="button" className="secondary-button" onClick={() => startEditThread(thread)}>
+                          編集
+                        </button>
+                        <button type="button" className="danger-button" onClick={() => handleDeleteThread(thread.id)}>
+                          削除
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </article>
+            ))
+          )}
+        </section>
+      </aside>
+
+      <section className="post-pane" aria-label="投稿一覧">
+        {selectedThread ? (
+          <>
+            <header className="post-header">
+              <div>
+                <p className="eyebrow">Thread detail</p>
+                <h2>{selectedThread.title}</h2>
+              </div>
+              <span className="live-badge">LIVE</span>
+            </header>
+
+            <div className="post-list">
+              {posts.map((post) => (
+                <article className={`post ${post.authorType}`} key={post.id}>
+                  <div className="post-meta">
+                    <strong>{post.number}</strong>
+                    <span>{post.authorName}</span>
+                    <time>{formatDate(post.createdAt)}</time>
+                  </div>
+                  {editingPostId === post.id ? (
+                    <form className="inline-edit-form post-edit-form" onSubmit={handleUpdatePost}>
+                      <textarea
+                        value={editingPostBody}
+                        onChange={(event) => setEditingPostBody(event.target.value)}
+                        aria-label="投稿本文を編集"
+                        rows={3}
+                      />
+                      <div className="action-row">
+                        <button type="submit" disabled={isSaving}>
+                          保存
+                        </button>
+                        <button type="button" className="secondary-button" onClick={() => setEditingPostId(null)}>
+                          やめる
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <>
+                      <p>{post.body}</p>
+                      {canManagePost(post) && (
+                        <div className="action-row post-actions">
+                          <button type="button" className="secondary-button" onClick={() => startEditPost(post)}>
+                            編集
+                          </button>
+                          <button type="button" className="danger-button" onClick={() => handleDeletePost(post)}>
+                            削除
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </article>
+              ))}
+            </div>
+
+            <form className="reply-form" onSubmit={handleAddReply}>
+              <input
+                value={replyBody}
+                onChange={(event) => setReplyBody(event.target.value)}
+                placeholder="名無しさんとしてレスを書く"
+              />
+              <button type="submit" disabled={isReplying || !replyBody.trim()}>
+                {isReplying ? '送信中...' : 'レスする'}
+              </button>
+            </form>
+          </>
+        ) : (
+          <div className="empty-detail">
+            <p className="eyebrow">No thread</p>
+            <h2>スレッドを作ると、ここに投稿が流れます。</h2>
+          </div>
+        )}
+      </section>
+    </main>
+  )
+}
+
+export default App
