@@ -132,22 +132,16 @@ function App() {
             break
           } catch (caught) {
             if (attempt === aiReplyRetryLimit) {
-              console.warn('AI replies failed, using fallback replies:', caught)
+              throw caught
             }
           }
         }
 
-        const fallbackReplies = [
-          'わかる、それはしんどい時あるよね。',
-          'そう感じるのも自然だと思う。',
-          'いったん吐き出せてるだけでも大事だと思う。',
-        ]
-        const finalReplies: string[] =
-          replies !== null && replies.length > 0
-            ? replies
-            : fallbackReplies.slice(0, neededReplyCount)
+        if (replies === null || replies.length === 0) {
+          throw new Error('AI返信が空でした。')
+        }
 
-        for (const [index, reply] of finalReplies.entries()) {
+        for (const [index, reply] of replies.entries()) {
           await addPost(
             targetPost.threadId,
             reply,
