@@ -364,6 +364,16 @@ code {
   background: #eef5ef;
 }
 
+.post.streaming {
+  border-style: dashed;
+  background: #f4fbf6;
+  box-shadow: 5px 5px 0 rgba(47, 125, 104, 0.82);
+}
+
+.post.streaming .post-meta strong {
+  background: #2f7d68;
+}
+
 .post-meta {
   display: flex;
   flex-wrap: wrap;
@@ -387,6 +397,10 @@ code {
   color: #20211d;
   line-height: 1.8;
   white-space: pre-wrap;
+}
+
+.post.streaming p {
+  color: #2f3a33;
 }
 
 .action-row {

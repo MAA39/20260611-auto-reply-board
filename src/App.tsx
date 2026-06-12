@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import './App.css'
-import { buildAiReplyPrompt } from './features/board/aiReply'
+import { buildAiReplyPrompt, getAiReplyTargetCount } from './features/board/aiReply'
+import { streamAiReplies } from './features/board/aiReplyStream'
 import { canManagePost, canManageThread } from './features/board/boardPermissions'
 import {
   addPost,
@@ -18,7 +19,9 @@ import type { BoardPost, BoardThread } from './features/board/types'
 import { firebaseConfigError } from './lib/firebase/firebaseApp'
 
 const aiReplyApiUrl = import.meta.env.VITE_AI_REPLY_API_URL ?? 'http://127.0.0.1:8789/api/ai-reply'
-const aiRepliesPerHumanPost = 3
+const aiReplyStreamApiUrl =
+  import.meta.env.VITE_AI_REPLY_STREAM_API_URL ??
+  aiReplyApiUrl.replace(/\/api\/ai-reply$/, '/api/ai-reply-stream')
 const aiReplyRetryLimit = 2
 
 function formatDate(date: Date | null) {
@@ -51,6 +54,7 @@ function App() {
   const [editingPostBody, setEditingPostBody] = useState('')
   const [isSaving, setIsSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [aiReplyPreviews, setAiReplyPreviews] = useState<Record<string, string>>({})
   const localProcessingPostIds = useRef(new Set<string>())
 
   useEffect(() => {
@@ -78,7 +82,7 @@ function App() {
     const queued = posts.filter((post) => post.authorType === 'human' && post.replyStatus === 'queued')
     const failed = posts.filter((post) => post.authorType === 'human' && post.replyStatus === 'failed')
     const incomplete = posts.filter(
-      (post) => post.authorType === 'human' && countAiRepliesForPost(posts, post.id) < aiRepliesPerHumanPost,
+      (post) => post.authorType === 'human' && countAiRepliesForPost(posts, post.id) < getAiReplyTargetCount(post),
     )
 
     return {
@@ -102,7 +106,9 @@ function App() {
 
       let successCount = 0
       try {
-        const neededReplyCount = aiRepliesPerHumanPost - existingReplyCount
+        const targetReplyCount = getAiReplyTargetCount(targetPost)
+        const neededReplyCount = targetReplyCount - existingReplyCount
+        setAiReplyPreviews((current) => ({ ...current, [targetPost.id]: '' }))
         const prompt = buildAiReplyPrompt({
           threadTitle,
           targetPost,
@@ -113,16 +119,18 @@ function App() {
 
         for (let attempt = 0; attempt <= aiReplyRetryLimit; attempt += 1) {
           try {
-            const response = await fetch(aiReplyApiUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ prompt, count: neededReplyCount }),
+            const data = await streamAiReplies({
+              url: aiReplyStreamApiUrl,
+              prompt,
+              count: neededReplyCount,
+              onChunk: (text) => {
+                setAiReplyPreviews((current) => ({
+                  ...current,
+                  [targetPost.id]: `${current[targetPost.id] ?? ''}${text}`,
+                }))
+              },
             })
-            const data = await response.json()
-            if (!response.ok || !Array.isArray(data.replies)) {
-              throw new Error(data.error ?? 'AI返信の生成に失敗しました。')
-            }
-            const parsedReplies = data.replies
+            const parsedReplies = data
               .filter((reply: unknown): reply is string => typeof reply === 'string')
               .map((reply: string) => reply.trim())
               .filter(Boolean)
@@ -134,6 +142,7 @@ function App() {
             if (attempt === aiReplyRetryLimit) {
               throw caught
             }
+            setAiReplyPreviews((current) => ({ ...current, [targetPost.id]: '' }))
           }
         }
 
@@ -152,10 +161,20 @@ function App() {
           )
           successCount += 1
         }
+        setAiReplyPreviews((current) => {
+          const next = { ...current }
+          delete next[targetPost.id]
+          return next
+        })
         await markPostReplyStatus(targetPost.threadId, targetPost.id, 'done')
       } catch (caught) {
         await markPostReplyStatus(targetPost.threadId, targetPost.id, successCount > 0 ? 'done' : 'failed')
-        setError(caught instanceof Error ? caught.message : 'AI返信に失敗しました。')
+        const message = caught instanceof Error ? caught.message : 'AI返信に失敗しました。'
+        setAiReplyPreviews((current) => ({
+          ...current,
+          [targetPost.id]: `${current[targetPost.id] ?? ''}\n[${message}]`.trim(),
+        }))
+        setError(message)
       }
     },
     [],
@@ -166,10 +185,11 @@ function App() {
 
     for (const post of posts) {
       const existingReplyCount = countAiRepliesForPost(posts, post.id)
+      const targetReplyCount = getAiReplyTargetCount(post)
       const needsAiReplies =
         post.authorType === 'human' &&
         post.replyStatus !== 'processing' &&
-        existingReplyCount < aiRepliesPerHumanPost
+        existingReplyCount < targetReplyCount
       if (!needsAiReplies || localProcessingPostIds.current.has(post.id)) continue
 
       localProcessingPostIds.current.add(post.id)
@@ -448,63 +468,75 @@ function App() {
 
             <div className="post-list">
               {posts.map((post) => (
-                <article className={`post ${post.authorType}`} key={post.id}>
-                  <div className="post-meta">
-                    <strong>{post.number}</strong>
-                    <span>{post.authorName}</span>
-                    <time>{formatDate(post.createdAt)}</time>
-                    {post.authorType === 'human' && post.replyStatus === 'queued' && (
-                      <span className="reply-status waiting">
-                        AI返信待ち {countAiRepliesForPost(posts, post.id)}/{aiRepliesPerHumanPost}
-                      </span>
-                    )}
-                    {post.authorType === 'human' && post.replyStatus === 'processing' && (
-                      <span className="reply-status processing">
-                        AI返信中 {countAiRepliesForPost(posts, post.id)}/{aiRepliesPerHumanPost}
-                      </span>
-                    )}
-                    {post.authorType === 'human' && post.replyStatus === 'failed' && (
-                      <span className="reply-status failed">AI返信失敗</span>
-                    )}
-                    {post.authorType === 'human' && post.replyStatus === 'done' && (
-                      <span className="reply-status done">
-                        AI返信 {countAiRepliesForPost(posts, post.id)}/{aiRepliesPerHumanPost}
-                      </span>
-                    )}
-                  </div>
-                  {editingPostId === post.id ? (
-                    <form className="inline-edit-form post-edit-form" onSubmit={handleUpdatePost}>
-                      <textarea
-                        value={editingPostBody}
-                        onChange={(event) => setEditingPostBody(event.target.value)}
-                        aria-label="投稿本文を編集"
-                        rows={3}
-                      />
-                      <div className="action-row">
-                        <button type="submit" disabled={isSaving}>
-                          保存
-                        </button>
-                        <button type="button" className="secondary-button" onClick={() => setEditingPostId(null)}>
-                          やめる
-                        </button>
-                      </div>
-                    </form>
-                  ) : (
-                    <>
-                      <p>{post.body}</p>
-                      {canManagePost(post) && (
-                        <div className="action-row post-actions">
-                          <button type="button" className="secondary-button" onClick={() => startEditPost(post)}>
-                            編集
+                <Fragment key={post.id}>
+                  <article className={`post ${post.authorType}`}>
+                    <div className="post-meta">
+                      <strong>{post.number}</strong>
+                      <span>{post.authorName}</span>
+                      <time>{formatDate(post.createdAt)}</time>
+                      {post.authorType === 'human' && post.replyStatus === 'queued' && (
+                        <span className="reply-status waiting">
+                          AI返信待ち {countAiRepliesForPost(posts, post.id)}/{getAiReplyTargetCount(post)}
+                        </span>
+                      )}
+                      {post.authorType === 'human' && post.replyStatus === 'processing' && (
+                        <span className="reply-status processing">
+                          AI返信中 {countAiRepliesForPost(posts, post.id)}/{getAiReplyTargetCount(post)}
+                        </span>
+                      )}
+                      {post.authorType === 'human' && post.replyStatus === 'failed' && (
+                        <span className="reply-status failed">AI返信失敗</span>
+                      )}
+                      {post.authorType === 'human' && post.replyStatus === 'done' && (
+                        <span className="reply-status done">
+                          AI返信 {countAiRepliesForPost(posts, post.id)}/{getAiReplyTargetCount(post)}
+                        </span>
+                      )}
+                    </div>
+                    {editingPostId === post.id ? (
+                      <form className="inline-edit-form post-edit-form" onSubmit={handleUpdatePost}>
+                        <textarea
+                          value={editingPostBody}
+                          onChange={(event) => setEditingPostBody(event.target.value)}
+                          aria-label="投稿本文を編集"
+                          rows={3}
+                        />
+                        <div className="action-row">
+                          <button type="submit" disabled={isSaving}>
+                            保存
                           </button>
-                          <button type="button" className="danger-button" onClick={() => handleDeletePost(post)}>
-                            削除
+                          <button type="button" className="secondary-button" onClick={() => setEditingPostId(null)}>
+                            やめる
                           </button>
                         </div>
-                      )}
-                    </>
+                      </form>
+                    ) : (
+                      <>
+                        <p>{post.body}</p>
+                        {canManagePost(post) && (
+                          <div className="action-row post-actions">
+                            <button type="button" className="secondary-button" onClick={() => startEditPost(post)}>
+                              編集
+                            </button>
+                            <button type="button" className="danger-button" onClick={() => handleDeletePost(post)}>
+                              削除
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </article>
+                  {post.authorType === 'human' && aiReplyPreviews[post.id] !== undefined && (
+                    <article className="post bot streaming" aria-live="polite">
+                      <div className="post-meta">
+                        <strong>...</strong>
+                        <span>名無しさん@AI</span>
+                        <span className="reply-status processing">生成中</span>
+                      </div>
+                      <p>{aiReplyPreviews[post.id] || '接続中...'}</p>
+                    </article>
                   )}
-                </article>
+                </Fragment>
               ))}
             </div>
 

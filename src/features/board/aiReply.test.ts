@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import type { BoardPost } from './types'
-import { buildAiReplyPrompt, isQueuedHumanPost } from './aiReply'
+import { buildAiReplyPrompt, getAiReplyTargetCount, isQueuedHumanPost } from './aiReply'
 
 const basePost: BoardPost = {
   id: 'post-1',
@@ -46,7 +46,11 @@ describe('buildAiReplyPrompt', () => {
     expect(prompt).toContain('前の返信')
     expect(prompt).toContain('30文字以上、90文字以内')
     expect(prompt).toContain('返信文だけを 3 行で返す')
+    expect(prompt).toContain('3〜10件')
     expect(prompt).toContain('2chふう')
+    expect(prompt).toContain('>>番号')
+    expect(prompt).toContain('人間の投稿にもAI同士の投稿にも')
+    expect(prompt).toContain('>>番号 の利用を嫌がらず')
     expect(prompt).toContain('入力内容に応じて返す')
     expect(prompt).toContain('名前付け、挨拶、確認、依頼には短く応じる')
     expect(prompt).toContain('返信対象への返事を最優先する')
@@ -58,5 +62,16 @@ describe('buildAiReplyPrompt', () => {
     expect(prompt).toContain('依頼を「面倒」「どうでもいい」「時間の無駄」と拒否しない')
     expect(prompt).toContain('「〜に対して返信する」のようなメタ説明は禁止')
     expect(prompt).toContain('出力例')
+  })
+})
+
+describe('getAiReplyTargetCount', () => {
+  test('returns a stable reply count between 3 and 10 for each post', () => {
+    const count = getAiReplyTargetCount(basePost)
+
+    expect(count).toBeGreaterThanOrEqual(3)
+    expect(count).toBeLessThanOrEqual(10)
+    expect(getAiReplyTargetCount(basePost)).toBe(count)
+    expect(getAiReplyTargetCount({ ...basePost, id: 'another-post' })).toBeGreaterThanOrEqual(3)
   })
 })
