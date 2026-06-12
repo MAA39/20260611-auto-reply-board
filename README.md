@@ -2,7 +2,7 @@
 
 Firebase / Cloud Firestore のリアルタイム購読とローカルLLMを使った匿名掲示板アプリです。
 
-ユーザーがスレッドやレスを投稿すると、`threads` コレクションと `posts` サブコレクションに保存されます。画面は Firestore の `onSnapshot` で投稿を検知し、人間の未処理投稿だけをローカルLLMへ送ります。AI返信もFirestoreに保存するため、別タブにも即時反映されます。
+ユーザーがスレッドやレスを投稿すると、`threads` コレクションと `posts` サブコレクションに保存されます。画面は Firestore の `onSnapshot` で投稿を検知し、人間の未処理投稿だけをローカルLLMへ送ります。LLMには1回だけ問い合わせ、JSONの `replies` 配列として3件分を受け取り、それをFirestoreの投稿として展開します。
 
 ## できること
 
@@ -12,7 +12,7 @@ Firebase / Cloud Firestore のリアルタイム購読とローカルLLMを使�
 - スレッド詳細の番号付きレス表示
 - 人間のレス投稿
 - 人間の投稿編集・削除
-- 人間の投稿を検知してローカルLLMが10件ほど返信
+- 人間の投稿を検知してローカルLLMが3件ほど返信
 - `onSnapshot` によるリアルタイム反映
 
 ## 使った技術
@@ -35,7 +35,7 @@ AI返信を使う場合は、別ターミナルでOllamaとローカルAI APIを
 
 ```bash
 ollama serve
-ollama pull qwen3.5-nothink
+ollama pull gemma4
 npm run ai
 ```
 
@@ -76,7 +76,7 @@ threads/{threadId}/posts/{postId}
 - `subscribeThreads`: `threads` を `updatedAt desc` で購読
 - `subscribePosts`: `threads/{threadId}/posts` を `number asc` で購読
 
-UI側は `onSnapshot` の結果をReact stateに入れて描画します。さらに `replyStatus: "queued"` の人間投稿を検知したら、ローカルAI APIへプロンプトを送り、返ってきた返信を `authorType: "bot"` の投稿としてFirestoreに追加します。
+UI側は `onSnapshot` の結果をReact stateに入れて描画します。さらに `replyStatus: "queued"` の人間投稿を検知したら、ローカルAI APIへプロンプトを送り、返ってきた `replies` 配列を `authorType: "bot"` の投稿としてFirestoreに追加します。
 
 重複返信を避けるため、人間投稿は次の状態を持ちます。
 
@@ -108,5 +108,5 @@ npm run build
 4. スレッドを編集・削除できる
 5. 詳細に1番目の投稿が出る
 6. 人間の投稿を編集・削除できる
-7. 数秒後から `名無しさん@AI 1` 〜 `名無しさん@AI 10` の返信が追加される
+7. 数秒後から `名無しさん@AI 1` 〜 `名無しさん@AI 3` の返信が追加される
 8. 別タブで開くと更新が反映される

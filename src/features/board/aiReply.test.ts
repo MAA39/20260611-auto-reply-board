@@ -26,6 +26,7 @@ describe('buildAiReplyPrompt', () => {
     const prompt = buildAiReplyPrompt({
       threadTitle: 'AI強い技死んだ',
       targetPost: basePost,
+      replyCount: 3,
       recentPosts: [
         basePost,
         {
@@ -44,5 +45,6 @@ describe('buildAiReplyPrompt', () => {
     expect(prompt).toContain('エンジニアの仕事が向いてない気がしてつらい')
     expect(prompt).toContain('前の返信')
     expect(prompt).toContain('100文字以内')
+    expect(prompt).toContain('replies は必ず 3 件')
   })
 })

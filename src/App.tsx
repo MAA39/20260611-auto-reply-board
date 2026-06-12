@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import './App.css'
-import { buildAiReplyPrompt, isQueuedHumanPost } from './features/board/aiReply'
+import { buildAiReplyPrompt } from './features/board/aiReply'
 import { canManagePost, canManageThread } from './features/board/boardPermissions'
 import {
   addPost,
@@ -18,7 +18,8 @@ import type { BoardPost, BoardThread } from './features/board/types'
 import { firebaseConfigError } from './lib/firebase/firebaseApp'
 
 const aiReplyApiUrl = import.meta.env.VITE_AI_REPLY_API_URL ?? 'http://127.0.0.1:8789/api/ai-reply'
-const aiRepliesPerHumanPost = 10
+const aiRepliesPerHumanPost = 3
+const aiReplyRetryLimit = 2
 
 function formatDate(date: Date | null) {
   if (!date) return '同期中'
@@ -28,6 +29,10 @@ function formatDate(date: Date | null) {
     hour: '2-digit',
     minute: '2-digit',
   }).format(date)
+}
+
+function countAiRepliesForPost(posts: BoardPost[], postId: string): number {
+  return posts.filter((post) => post.authorType === 'bot' && post.sourcePostId === postId).length
 }
 
 function App() {
@@ -68,41 +73,94 @@ function App() {
     [selectedThreadId, threads],
   )
 
+  const aiReplyState = useMemo(() => {
+    const processing = posts.filter((post) => post.authorType === 'human' && post.replyStatus === 'processing')
+    const queued = posts.filter((post) => post.authorType === 'human' && post.replyStatus === 'queued')
+    const failed = posts.filter((post) => post.authorType === 'human' && post.replyStatus === 'failed')
+    const incomplete = posts.filter(
+      (post) => post.authorType === 'human' && countAiRepliesForPost(posts, post.id) < aiRepliesPerHumanPost,
+    )
+
+    return {
+      processingCount: processing.length,
+      queuedCount: queued.length,
+      failedCount: failed.length,
+      incompleteCount: incomplete.length,
+      isActive: processing.length > 0 || queued.length > 0 || incomplete.length > 0,
+    }
+  }, [posts])
+
   const respondWithAi = useCallback(
-    async (threadTitle: string, targetPost: BoardPost, recentPosts: BoardPost[]) => {
+    async (
+      threadTitle: string,
+      targetPost: BoardPost,
+      recentPosts: BoardPost[],
+      existingReplyCount: number,
+    ) => {
       const claimed = await claimPostForAiReply(targetPost.threadId, targetPost.id)
       if (!claimed) return
 
+      let successCount = 0
       try {
-        for (let index = 0; index < aiRepliesPerHumanPost; index += 1) {
-          const prompt = buildAiReplyPrompt({
-            threadTitle,
-            targetPost,
-            recentPosts,
-            replyIndex: index + 1,
-          })
-          const response = await fetch(aiReplyApiUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ prompt }),
-          })
-          const data = await response.json()
-          if (!response.ok || typeof data.reply !== 'string') {
-            throw new Error(data.error ?? 'AI返信の生成に失敗しました。')
-          }
+        const neededReplyCount = aiRepliesPerHumanPost - existingReplyCount
+        const prompt = buildAiReplyPrompt({
+          threadTitle,
+          targetPost,
+          recentPosts,
+          replyCount: neededReplyCount,
+        })
+        let replies: string[] | null = null
 
+        for (let attempt = 0; attempt <= aiReplyRetryLimit; attempt += 1) {
+          try {
+            const response = await fetch(aiReplyApiUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ prompt, count: neededReplyCount }),
+            })
+            const data = await response.json()
+            if (!response.ok || !Array.isArray(data.replies)) {
+              throw new Error(data.error ?? 'AI返信の生成に失敗しました。')
+            }
+            const parsedReplies = data.replies
+              .filter((reply: unknown): reply is string => typeof reply === 'string')
+              .map((reply: string) => reply.trim())
+              .filter(Boolean)
+              .slice(0, neededReplyCount)
+            if (parsedReplies.length === 0) throw new Error('AI返信が空でした。')
+            replies = parsedReplies
+            break
+          } catch (caught) {
+            if (attempt === aiReplyRetryLimit) {
+              console.warn('AI replies failed, using fallback replies:', caught)
+            }
+          }
+        }
+
+        const fallbackReplies = [
+          'わかる、それはしんどい時あるよね。',
+          'そう感じるのも自然だと思う。',
+          'いったん吐き出せてるだけでも大事だと思う。',
+        ]
+        const finalReplies: string[] =
+          replies !== null && replies.length > 0
+            ? replies
+            : fallbackReplies.slice(0, neededReplyCount)
+
+        for (const [index, reply] of finalReplies.entries()) {
           await addPost(
             targetPost.threadId,
-            data.reply,
-            recentPosts.length + index + 1,
+            reply,
+            recentPosts.length + existingReplyCount + index + 1,
             'bot',
-            `名無しさん@AI ${index + 1}`,
+            `名無しさん@AI ${existingReplyCount + index + 1}`,
             targetPost.id,
           )
+          successCount += 1
         }
         await markPostReplyStatus(targetPost.threadId, targetPost.id, 'done')
       } catch (caught) {
-        await markPostReplyStatus(targetPost.threadId, targetPost.id, 'failed')
+        await markPostReplyStatus(targetPost.threadId, targetPost.id, successCount > 0 ? 'done' : 'failed')
         setError(caught instanceof Error ? caught.message : 'AI返信に失敗しました。')
       }
     },
@@ -110,13 +168,18 @@ function App() {
   )
 
   useEffect(() => {
-    if (!selectedThread || posts.length === 0) return
+      if (!selectedThread || posts.length === 0) return
 
     for (const post of posts) {
-      if (!isQueuedHumanPost(post) || localProcessingPostIds.current.has(post.id)) continue
+      const existingReplyCount = countAiRepliesForPost(posts, post.id)
+      const needsAiReplies =
+        post.authorType === 'human' &&
+        post.replyStatus !== 'processing' &&
+        existingReplyCount < aiRepliesPerHumanPost
+      if (!needsAiReplies || localProcessingPostIds.current.has(post.id)) continue
 
       localProcessingPostIds.current.add(post.id)
-      void respondWithAi(selectedThread.title, post, posts).finally(() => {
+      void respondWithAi(selectedThread.title, post, posts, existingReplyCount).finally(() => {
         localProcessingPostIds.current.delete(post.id)
       })
       break
@@ -374,7 +437,19 @@ function App() {
                 <p className="eyebrow">Thread detail</p>
                 <h2>{selectedThread.title}</h2>
               </div>
-              <span className="live-badge">LIVE</span>
+              <div className="header-status">
+                {aiReplyState.isActive && (
+                  <span className="ai-status-badge">
+                    AI返信中
+                    {aiReplyState.processingCount > 0 && ` ${aiReplyState.processingCount}`}
+                    {aiReplyState.queuedCount > 0 && ` / 待ち ${aiReplyState.queuedCount}`}
+                  </span>
+                )}
+                {aiReplyState.failedCount > 0 && (
+                  <span className="ai-status-badge failed">失敗 {aiReplyState.failedCount}</span>
+                )}
+                <span className="live-badge">LIVE</span>
+              </div>
             </header>
 
             <div className="post-list">
@@ -384,6 +459,24 @@ function App() {
                     <strong>{post.number}</strong>
                     <span>{post.authorName}</span>
                     <time>{formatDate(post.createdAt)}</time>
+                    {post.authorType === 'human' && post.replyStatus === 'queued' && (
+                      <span className="reply-status waiting">
+                        AI返信待ち {countAiRepliesForPost(posts, post.id)}/{aiRepliesPerHumanPost}
+                      </span>
+                    )}
+                    {post.authorType === 'human' && post.replyStatus === 'processing' && (
+                      <span className="reply-status processing">
+                        AI返信中 {countAiRepliesForPost(posts, post.id)}/{aiRepliesPerHumanPost}
+                      </span>
+                    )}
+                    {post.authorType === 'human' && post.replyStatus === 'failed' && (
+                      <span className="reply-status failed">AI返信失敗</span>
+                    )}
+                    {post.authorType === 'human' && post.replyStatus === 'done' && (
+                      <span className="reply-status done">
+                        AI返信 {countAiRepliesForPost(posts, post.id)}/{aiRepliesPerHumanPost}
+                      </span>
+                    )}
                   </div>
                   {editingPostId === post.id ? (
                     <form className="inline-edit-form post-edit-form" onSubmit={handleUpdatePost}>

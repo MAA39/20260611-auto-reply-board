@@ -192,7 +192,7 @@ export async function claimPostForAiReply(threadId: string, postId: string): Pro
     if (!snapshot.exists()) return false
 
     const data = snapshot.data()
-    if (data.authorType !== 'human' || data.replyStatus !== 'queued') return false
+    if (data.authorType !== 'human' || data.replyStatus === 'processing') return false
 
     transaction.update(postRef, {
       replyStatus: 'processing',

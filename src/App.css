@@ -300,6 +300,13 @@ code {
   padding: 22px 26px;
 }
 
+.header-status {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .post-header h2,
 .empty-detail h2 {
   font-size: 34px;
@@ -308,6 +315,33 @@ code {
 .live-badge {
   background: #d9422b;
   color: #fffaf0;
+}
+
+.ai-status-badge,
+.reply-status {
+  border: 1px solid #20211d;
+  background: #f0b429;
+  color: #20211d;
+  font-size: 11px;
+  font-weight: 900;
+  padding: 2px 7px;
+}
+
+.ai-status-badge.failed,
+.reply-status.failed {
+  background: #ffe1d8;
+}
+
+.reply-status.processing {
+  background: #e5f0ff;
+}
+
+.reply-status.waiting {
+  background: #fffaf0;
+}
+
+.reply-status.done {
+  background: #eef5ef;
 }
 
 .post-list {
