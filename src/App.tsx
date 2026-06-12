@@ -1,6 +1,11 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import './App.css'
-import { buildAiReplyPrompt, getAiReplyTargetCount } from './features/board/aiReply'
+import {
+  applyReplyAnchors,
+  assignReplyAnchors,
+  buildAiReplyPrompt,
+  getAiReplyTargetCount,
+} from './features/board/aiReply'
 import { streamAiReplies } from './features/board/aiReplyStream'
 import { canManagePost, canManageThread } from './features/board/boardPermissions'
 import {
@@ -108,12 +113,19 @@ function App() {
       try {
         const targetReplyCount = getAiReplyTargetCount(targetPost)
         const neededReplyCount = targetReplyCount - existingReplyCount
+        const replyAnchors = assignReplyAnchors(
+          targetPost.number,
+          recentPosts.map((post) => post.number),
+          neededReplyCount,
+          `${targetPost.threadId}:${targetPost.id}:${existingReplyCount}:${neededReplyCount}`,
+        )
         setAiReplyPreviews((current) => ({ ...current, [targetPost.id]: '' }))
         const prompt = buildAiReplyPrompt({
           threadTitle,
           targetPost,
           recentPosts,
           replyCount: neededReplyCount,
+          replyAnchors,
         })
         let replies: string[] | null = null
 
@@ -130,7 +142,7 @@ function App() {
                 }))
               },
             })
-            const parsedReplies = data
+            const parsedReplies = applyReplyAnchors(data, replyAnchors)
               .filter((reply: unknown): reply is string => typeof reply === 'string')
               .map((reply: string) => reply.trim())
               .filter(Boolean)
