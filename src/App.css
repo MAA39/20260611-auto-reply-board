@@ -181,6 +181,38 @@ button:disabled {
   font-weight: 800;
 }
 
+.db-error-banner {
+  display: grid;
+  gap: 8px;
+  border: 2px solid #8d1d1d;
+  background: #ffe9e5;
+  color: #5c1111;
+  padding: 12px;
+  box-shadow: 4px 4px 0 #20211d;
+}
+
+.db-error-banner strong {
+  color: #8d1d1d;
+  font-size: 13px;
+  font-weight: 900;
+}
+
+.db-error-banner span {
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1.55;
+}
+
+.db-error-close {
+  justify-self: start;
+  background: #fffaf0;
+  padding: 7px 10px;
+}
+
+.post-db-error {
+  margin: 24px 28px 0;
+}
+
 .learning-note {
   padding: 18px;
 }

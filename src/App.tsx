@@ -3,6 +3,7 @@ import './App.css'
 import {
   applyReplyAnchors,
   assignReplyAnchors,
+  buildFallbackAiReplies,
   buildAiReplyPrompt,
   getAiReplyTargetCount,
 } from './features/board/aiReply'
@@ -28,6 +29,7 @@ const aiReplyStreamApiUrl =
   import.meta.env.VITE_AI_REPLY_STREAM_API_URL ??
   aiReplyApiUrl.replace(/\/api\/ai-reply$/, '/api/ai-reply-stream')
 const aiReplyRetryLimit = 2
+const databaseOperationTimeoutMs = 15_000
 
 function formatDate(date: Date | null) {
   if (!date) return '同期中'
@@ -41,6 +43,39 @@ function formatDate(date: Date | null) {
 
 function countAiRepliesForPost(posts: BoardPost[], postId: string): number {
   return posts.filter((post) => post.authorType === 'bot' && post.sourcePostId === postId).length
+}
+
+function getErrorMessage(caught: unknown): string {
+  if (caught instanceof Error) return caught.message
+  return String(caught)
+}
+
+function formatDatabaseError(action: string, caught: unknown): string {
+  const code = typeof caught === 'object' && caught !== null && 'code' in caught ? String(caught.code) : ''
+  const message = getErrorMessage(caught)
+
+  if (code.includes('resource-exhausted') || message.includes('RESOURCE_EXHAUSTED')) {
+    return `${action}: Firestoreの上限に達しています。課金設定、quota、または反映待ちを確認してください。`
+  }
+
+  if (code.includes('permission-denied') || message.includes('PERMISSION_DENIED')) {
+    return `${action}: Firestoreの権限がありません。Rulesがテストモードまたは許可状態になっているか確認してください。`
+  }
+
+  if (message.includes('timed out')) {
+    return `${action}: Firestoreから応答がありません。ネットワーク、quota、または権限を確認してください。`
+  }
+
+  return `${action}: ${message}`
+}
+
+function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) => {
+      window.setTimeout(() => reject(new Error(`${label} timed out`)), databaseOperationTimeoutMs)
+    }),
+  ])
 }
 
 function App() {
@@ -59,22 +94,38 @@ function App() {
   const [editingPostBody, setEditingPostBody] = useState('')
   const [isSaving, setIsSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [dbError, setDbError] = useState<string | null>(null)
   const [aiReplyPreviews, setAiReplyPreviews] = useState<Record<string, string>>({})
   const localProcessingPostIds = useRef(new Set<string>())
 
   useEffect(() => {
     if (firebaseConfigError) return
 
-    return subscribeThreads((nextThreads) => {
-      setThreads(nextThreads)
-      setSelectedThreadId((current) => current ?? nextThreads[0]?.id ?? null)
-    })
+    return subscribeThreads(
+      (nextThreads) => {
+        setDbError(null)
+        setThreads(nextThreads)
+        setSelectedThreadId((current) => current ?? nextThreads[0]?.id ?? null)
+      },
+      (caught) => {
+        setDbError(formatDatabaseError('スレッド一覧の購読に失敗しました', caught))
+      },
+    )
   }, [])
 
   useEffect(() => {
     if (!selectedThreadId || firebaseConfigError) return
 
-    return subscribePosts(selectedThreadId, setPosts)
+    return subscribePosts(
+      selectedThreadId,
+      (nextPosts) => {
+        setDbError(null)
+        setPosts(nextPosts)
+      },
+      (caught) => {
+        setDbError(formatDatabaseError('投稿一覧の購読に失敗しました', caught))
+      },
+    )
   }, [selectedThreadId])
 
   const selectedThread = useMemo(
@@ -106,11 +157,14 @@ function App() {
       recentPosts: BoardPost[],
       existingReplyCount: number,
     ) => {
-      const claimed = await claimPostForAiReply(targetPost.threadId, targetPost.id)
-      if (!claimed) return
-
       let successCount = 0
       try {
+        const claimed = await withTimeout(
+          claimPostForAiReply(targetPost.threadId, targetPost.id),
+          'claim AI reply target',
+        )
+        if (!claimed) return
+
         const targetReplyCount = getAiReplyTargetCount(targetPost)
         const neededReplyCount = targetReplyCount - existingReplyCount
         const replyAnchors = assignReplyAnchors(
@@ -150,9 +204,15 @@ function App() {
             if (parsedReplies.length === 0) throw new Error('AI返信が空でした。')
             replies = parsedReplies
             break
-          } catch (caught) {
+          } catch {
             if (attempt === aiReplyRetryLimit) {
-              throw caught
+              const fallbackReplies = buildFallbackAiReplies(targetPost, neededReplyCount)
+              replies = applyReplyAnchors(fallbackReplies, replyAnchors)
+              setAiReplyPreviews((current) => ({
+                ...current,
+                [targetPost.id]: '簡易レスに切り替えました。',
+              }))
+              break
             }
             setAiReplyPreviews((current) => ({ ...current, [targetPost.id]: '' }))
           }
@@ -163,13 +223,16 @@ function App() {
         }
 
         for (const [index, reply] of replies.entries()) {
-          await addPost(
-            targetPost.threadId,
-            reply,
-            recentPosts.length + existingReplyCount + index + 1,
-            'bot',
-            `名無しさん@AI ${existingReplyCount + index + 1}`,
-            targetPost.id,
+          await withTimeout(
+            addPost(
+              targetPost.threadId,
+              reply,
+              recentPosts.length + existingReplyCount + index + 1,
+              'bot',
+              `名無しさん@AI ${existingReplyCount + index + 1}`,
+              targetPost.id,
+            ),
+            'add AI reply',
           )
           successCount += 1
         }
@@ -178,15 +241,23 @@ function App() {
           delete next[targetPost.id]
           return next
         })
-        await markPostReplyStatus(targetPost.threadId, targetPost.id, 'done')
+        await withTimeout(markPostReplyStatus(targetPost.threadId, targetPost.id, 'done'), 'mark AI reply done')
       } catch (caught) {
-        await markPostReplyStatus(targetPost.threadId, targetPost.id, successCount > 0 ? 'done' : 'failed')
-        const message = caught instanceof Error ? caught.message : 'AI返信に失敗しました。'
+        try {
+          await withTimeout(
+            markPostReplyStatus(targetPost.threadId, targetPost.id, successCount > 0 ? 'done' : 'failed'),
+            'mark AI reply failed',
+          )
+        } catch {
+          // 元のAI/DBエラーを画面に出すため、状態保存失敗はここでは握る。
+        }
+        const message = formatDatabaseError('AI返信に失敗しました', caught)
         setAiReplyPreviews((current) => ({
           ...current,
           [targetPost.id]: `${current[targetPost.id] ?? ''}\n[${message}]`.trim(),
         }))
         setError(message)
+        setDbError(message)
       }
     },
     [],
@@ -219,13 +290,15 @@ function App() {
     setIsCreating(true)
     setError(null)
     try {
-      const threadId = await createThread({ title: newTitle, body: newBody })
+      const threadId = await withTimeout(createThread({ title: newTitle, body: newBody }), 'create thread')
       setPosts([])
       setSelectedThreadId(threadId)
       setNewTitle('')
       setNewBody('')
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'スレッド作成に失敗しました。')
+      const message = formatDatabaseError('スレッド作成に失敗しました', caught)
+      setError(message)
+      setDbError(message)
     } finally {
       setIsCreating(false)
     }
@@ -238,10 +311,12 @@ function App() {
     setIsReplying(true)
     setError(null)
     try {
-      await addPost(selectedThreadId, replyBody, posts.length + 1)
+      await withTimeout(addPost(selectedThreadId, replyBody, posts.length + 1), 'add reply')
       setReplyBody('')
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'レス投稿に失敗しました。')
+      const message = formatDatabaseError('レス投稿に失敗しました', caught)
+      setError(message)
+      setDbError(message)
     } finally {
       setIsReplying(false)
     }
@@ -262,13 +337,18 @@ function App() {
     setIsSaving(true)
     setError(null)
     try {
-      await updateThread(editingThreadId, {
-        title: editingThreadTitle,
-        body: editingThreadBody,
-      })
+      await withTimeout(
+        updateThread(editingThreadId, {
+          title: editingThreadTitle,
+          body: editingThreadBody,
+        }),
+        'update thread',
+      )
       setEditingThreadId(null)
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'スレッド更新に失敗しました。')
+      const message = formatDatabaseError('スレッド更新に失敗しました', caught)
+      setError(message)
+      setDbError(message)
     } finally {
       setIsSaving(false)
     }
@@ -279,13 +359,15 @@ function App() {
 
     setError(null)
     try {
-      await deleteThread(threadId)
+      await withTimeout(deleteThread(threadId), 'delete thread')
       if (selectedThreadId === threadId) {
         setSelectedThreadId(null)
         setPosts([])
       }
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'スレッド削除に失敗しました。')
+      const message = formatDatabaseError('スレッド削除に失敗しました', caught)
+      setError(message)
+      setDbError(message)
     }
   }
 
@@ -301,10 +383,12 @@ function App() {
     setIsSaving(true)
     setError(null)
     try {
-      await updatePost(selectedThreadId, editingPostId, editingPostBody)
+      await withTimeout(updatePost(selectedThreadId, editingPostId, editingPostBody), 'update post')
       setEditingPostId(null)
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : '投稿更新に失敗しました。')
+      const message = formatDatabaseError('投稿更新に失敗しました', caught)
+      setError(message)
+      setDbError(message)
     } finally {
       setIsSaving(false)
     }
@@ -315,9 +399,11 @@ function App() {
 
     setError(null)
     try {
-      await deletePost(post.threadId, post.id)
+      await withTimeout(deletePost(post.threadId, post.id), 'delete post')
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : '投稿削除に失敗しました。')
+      const message = formatDatabaseError('投稿削除に失敗しました', caught)
+      setError(message)
+      setDbError(message)
     }
   }
 
@@ -347,6 +433,16 @@ function App() {
                 スレを立てると人間の投稿を検知してローカルLLMが返信します。別タブで開くと更新が即時反映されます。
               </p>
             </div>
+
+            {dbError && (
+              <div className="db-error-banner" role="alert">
+                <strong>Firestoreエラー</strong>
+                <span>{dbError}</span>
+                <button type="button" className="db-error-close" onClick={() => setDbError(null)} aria-label="Firestoreエラーを閉じる">
+                  閉じる
+                </button>
+              </div>
+            )}
 
             <form className="thread-form" onSubmit={handleCreateThread}>
               <label>
@@ -477,6 +573,13 @@ function App() {
                 <span className="live-badge">LIVE</span>
               </div>
             </header>
+
+            {dbError && (
+              <div className="db-error-banner post-db-error" role="alert">
+                <strong>Firestoreエラー</strong>
+                <span>{dbError}</span>
+              </div>
+            )}
 
             <div className="post-list">
               {posts.map((post) => (

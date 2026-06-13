@@ -3,6 +3,7 @@ import type { BoardPost } from './types'
 import {
   applyReplyAnchors,
   assignReplyAnchors,
+  buildFallbackAiReplies,
   buildAiReplyPrompt,
   getAiReplyTargetCount,
   isQueuedHumanPost,
@@ -145,6 +146,17 @@ describe('applyReplyAnchors', () => {
       'アンカーなしの本文',
       '>>4 別の勝手なアンカー',
     ])
+  })
+})
+
+describe('buildFallbackAiReplies', () => {
+  test('returns simple bulletin-board replies when the local LLM is unavailable', () => {
+    const replies = buildFallbackAiReplies(basePost, 4)
+
+    expect(replies).toHaveLength(4)
+    expect(replies.every((reply) => reply.length > 0)).toBe(true)
+    expect(replies[0]).toContain('エンジニア')
+    expect(replies.some((reply) => reply.includes('ローカルAI'))).toBe(false)
   })
 })
 

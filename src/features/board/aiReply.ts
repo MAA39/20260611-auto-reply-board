@@ -157,6 +157,24 @@ export function applyReplyAnchors(replies: string[], anchors: ReplyAnchor[]): st
   })
 }
 
+export function buildFallbackAiReplies(targetPost: BoardPost, count: number): string[] {
+  const topic = targetPost.body.trim().replace(/\s+/g, ' ').slice(0, 28) || 'それ'
+  const templates = [
+    `${topic}って話、雑に見えて地味にスレ伸びるやつだな`,
+    `わかる、${topic}の時点でちょっと引っかかる感じあるわ`,
+    `${topic}、これだけで何人か反応してくるの掲示板っぽい`,
+    `それは草、${topic}だけ投げられても妙に気になるんだよな`,
+    `まあ${topic}なら、とりあえず一回レス付けたくなる空気はある`,
+    `なんか分からんけど、${topic}って文字面だけで少し強い`,
+    `その話題、深掘りするほどでもないのに妙に残るタイプだわ`,
+    `とりあえず置いとくにはちょうどいい話題でワロタ`,
+    `名無しが集まって雑に拾うには、こういう投稿が一番やりやすい`,
+    `スレの最初としては十分だろ、あとは流れでどうにかなるやつ`,
+  ]
+
+  return Array.from({ length: count }, (_, index) => templates[index % templates.length])
+}
+
 export function buildAiReplyPrompt({
   threadTitle,
   targetPost,

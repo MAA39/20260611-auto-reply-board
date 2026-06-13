@@ -2,7 +2,9 @@
 
 Firebase / Cloud Firestore のリアルタイム購読とローカルLLMを使った匿名掲示板アプリです。
 
-ユーザーがスレッドやレスを投稿すると、`threads` コレクションと `posts` サブコレクションに保存されます。画面は Firestore の `onSnapshot` で投稿を検知し、人間の未処理投稿だけをローカルLLMへ送ります。LLMには1回だけ問い合わせ、JSONの `replies` 配列として3件分を受け取り、それをFirestoreの投稿として展開します。
+課題発表用の詳しい説明は [docs/app-explanation.md](docs/app-explanation.md) にまとめています。
+
+ユーザーがスレッドやレスを投稿すると、`threads` コレクションと `posts` サブコレクションに保存されます。画面は Firestore の `onSnapshot` で投稿を検知し、人間の未処理投稿だけをローカルLLMへ送ります。ローカルAIサーバーはSSEで生成途中のテキストを返し、最後に3〜10件の返信本文をFirestoreのAI投稿として展開します。`>>1` のようなアンカーはAIに任せず、アプリ側で割り当てます。
 
 ## できること
 
@@ -12,7 +14,9 @@ Firebase / Cloud Firestore のリアルタイム購読とローカルLLMを使�
 - スレッド詳細の番号付きレス表示
 - 人間のレス投稿
 - 人間の投稿編集・削除
-- 人間の投稿を検知してローカルLLMが3件ほど返信
+- 人間の投稿を検知してローカルLLMが3〜10件ほど返信
+- SSEによる生成中プレビュー
+- アプリ側で `>>番号` の返信先を割り当て
 - `onSnapshot` によるリアルタイム反映
 
 ## 使った技術
@@ -35,9 +39,35 @@ AI返信を使う場合は、別ターミナルでOllamaとローカルAI APIを
 
 ```bash
 ollama serve
-ollama pull gemma4
-npm run ai
+ollama pull qwen3.6:latest
+OLLAMA_MODEL=qwen3.6:latest npm run ai
 ```
+
+別のOllamaモデルを使う場合は、`OLLAMA_MODEL` にモデル名を指定してください。
+
+## GitHub Pages 版とローカルAIサーバー
+
+GitHub Pages はReactアプリの静的ファイルを配信するだけです。Firestoreの読み書きはクラウド上のFirebaseへ接続しますが、AI返信の生成は `VITE_AI_REPLY_API_URL` に設定したローカルAI APIへブラウザからアクセスします。
+
+現在の設定では、AI APIは次を見に行きます。
+
+```txt
+http://127.0.0.1:8789/api/ai-reply
+```
+
+`127.0.0.1` はGitHub Pagesのサーバーではなく、そのページを開いている人のPC自身です。そのため、GitHub Pages版でAI返信まで動かすには、利用者のPCでOllamaとローカルAIサーバーを起動しておく必要があります。
+
+Firestoreの投稿保存とリアルタイム同期は、ローカルAIサーバーがなくても動きます。ただしAI返信は作られません。
+
+ローカルAIサーバーやOllamaに接続できない場合、アプリは投稿保存を止めず、簡易的な2ch風テンプレ返信に切り替えます。これにより、Ollamaが未インストールの環境でもFirestoreの投稿保存と掲示板の流れは確認できます。
+
+## Firestore エラー表示
+
+Firestoreの購読や書き込みでエラーが起きた場合は、画面上に `Firestoreエラー` として表示します。発表中に画面が止まって見えるだけだと原因が分からないため、代表的な原因もメッセージに含めています。
+
+- `resource-exhausted`: Firestoreのquotaや課金反映待ちで、読み書き上限に当たっています。
+- `permission-denied`: Firestore Rulesで読み書きが許可されていません。テストモードのRulesや公開状態を確認します。
+- `timed out`: Firestoreから一定時間応答がありません。ネットワーク、quota、Rulesを確認します。
 
 Firebase設定は `.env.local` に入れています。新しく作る場合は `.env.example` をコピーして、Firebase Console のWebアプリ設定を入れてください。
 
@@ -108,5 +138,5 @@ npm run build
 4. スレッドを編集・削除できる
 5. 詳細に1番目の投稿が出る
 6. 人間の投稿を編集・削除できる
-7. 数秒後から `名無しさん@AI 1` 〜 `名無しさん@AI 3` の返信が追加される
+7. 数秒後から `名無しさん@AI 1` 以降のAI返信が3〜10件追加される
 8. 別タブで開くと更新が反映される

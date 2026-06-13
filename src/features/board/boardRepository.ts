@@ -24,6 +24,8 @@ import type {
   ReplyStatus,
 } from './types'
 
+type SubscribeErrorHandler = (error: Error) => void
+
 type TimestampLike = {
   toDate: () => Date
 }
@@ -42,55 +44,67 @@ function toDate(value: unknown): Date | null {
   return null
 }
 
-export function subscribeThreads(onChange: (threads: BoardThread[]) => void): Unsubscribe {
+export function subscribeThreads(
+  onChange: (threads: BoardThread[]) => void,
+  onError?: SubscribeErrorHandler,
+): Unsubscribe {
   const threadsQuery = query(collection(requireDb(), 'threads'), orderBy('updatedAt', 'desc'))
 
-  return onSnapshot(threadsQuery, (snapshot) => {
-    onChange(
-      snapshot.docs.map((threadDoc) => {
-        const data = threadDoc.data()
-        return {
-          id: threadDoc.id,
-          title: String(data.title ?? ''),
-          bodyPreview: String(data.bodyPreview ?? ''),
-          postCount: Number(data.postCount ?? 0),
-          autoReplyStatus: (data.autoReplyStatus ?? 'idle') as AutoReplyStatus,
-          createdAt: toDate(data.createdAt),
-          updatedAt: toDate(data.updatedAt),
-        }
-      }),
-    )
-  })
+  return onSnapshot(
+    threadsQuery,
+    (snapshot) => {
+      onChange(
+        snapshot.docs.map((threadDoc) => {
+          const data = threadDoc.data()
+          return {
+            id: threadDoc.id,
+            title: String(data.title ?? ''),
+            bodyPreview: String(data.bodyPreview ?? ''),
+            postCount: Number(data.postCount ?? 0),
+            autoReplyStatus: (data.autoReplyStatus ?? 'idle') as AutoReplyStatus,
+            createdAt: toDate(data.createdAt),
+            updatedAt: toDate(data.updatedAt),
+          }
+        }),
+      )
+    },
+    onError,
+  )
 }
 
 export function subscribePosts(
   threadId: string,
   onChange: (posts: BoardPost[]) => void,
+  onError?: SubscribeErrorHandler,
 ): Unsubscribe {
   const postsQuery = query(
     collection(requireDb(), 'threads', threadId, 'posts'),
     orderBy('number', 'asc'),
   )
 
-  return onSnapshot(postsQuery, (snapshot) => {
-    onChange(
-      snapshot.docs.map((postDoc) => {
-        const data = postDoc.data()
-        return {
-          id: postDoc.id,
-          threadId: String(data.threadId ?? threadId),
-          number: Number(data.number ?? 0),
-          authorType: data.authorType === 'bot' ? 'bot' : 'human',
-          authorName: String(data.authorName ?? '名無しさん'),
-          body: String(data.body ?? ''),
-          createdAt: toDate(data.createdAt),
-          replyStatus: (data.replyStatus ?? 'none') as ReplyStatus,
-          sourcePostId:
-            typeof data.sourcePostId === 'string' ? String(data.sourcePostId) : undefined,
-        }
-      }),
-    )
-  })
+  return onSnapshot(
+    postsQuery,
+    (snapshot) => {
+      onChange(
+        snapshot.docs.map((postDoc) => {
+          const data = postDoc.data()
+          return {
+            id: postDoc.id,
+            threadId: String(data.threadId ?? threadId),
+            number: Number(data.number ?? 0),
+            authorType: data.authorType === 'bot' ? 'bot' : 'human',
+            authorName: String(data.authorName ?? '名無しさん'),
+            body: String(data.body ?? ''),
+            createdAt: toDate(data.createdAt),
+            replyStatus: (data.replyStatus ?? 'none') as ReplyStatus,
+            sourcePostId:
+              typeof data.sourcePostId === 'string' ? String(data.sourcePostId) : undefined,
+          }
+        }),
+      )
+    },
+    onError,
+  )
 }
 
 export async function createThread(input: CreateThreadInput): Promise<string> {
